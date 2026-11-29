@@ -25,6 +25,7 @@ $ZipTargets = @(
     @{ Platform = 'Linux'; GOOS = 'linux'; GOARCH = 'amd64'; Ext = ''; OutputSuffix = 'linux-x64' }
     @{ Platform = 'Linux'; GOOS = 'linux'; GOARCH = 'arm64'; Ext = ''; OutputSuffix = 'linux-arm64' }
     @{ Platform = 'Linux'; GOOS = 'linux'; GOARCH = 'arm'; Ext = ''; OutputSuffix = 'linux-armv7' }
+    @{ Platform = 'Linux'; GOOS = 'linux'; GOARCH = 'mipsle'; Ext = ''; OutputSuffix = 'linux-mipsle' }
     @{ Platform = 'macOS'; GOOS = 'darwin'; GOARCH = 'amd64'; Ext = ''; OutputSuffix = 'darwin-x64' }
     @{ Platform = 'macOS'; GOOS = 'darwin'; GOARCH = 'arm64'; Ext = ''; OutputSuffix = 'darwin-arm64' }
     @{ Platform = 'FreeBSD'; GOOS = 'freebsd'; GOARCH = 'amd64'; Ext = ''; OutputSuffix = 'freebsd-x64' }
