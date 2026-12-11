@@ -1,3 +1,13 @@
+// 取页面元素
+function byId(id) {
+  return document.getElementById(id);
+}
+
+// 文本没有变化时不写 DOM
+function setText(node, text) {
+  if (node.textContent !== text) { node.textContent = text; }
+}
+
 // 把字节数格式化成便于阅读的单位
 function formatBytes(value) {
   var size = Number(value) || 0;

@@ -29,13 +29,14 @@ const (
 
 // 界面运行参数
 const (
-	tokenCookie     = "tunnelexit_web_token" // 口令校验通过后写入的 Cookie 名，避免后续请求反复携带查询参数
-	readTimeout     = 10 * time.Second       // 读取请求头的超时
-	writeTimeout    = 30 * time.Second       // 写出响应的超时，留足时间用于输出较长的日志尾部
-	maxConfigBody   = 64 * 1024              // 配置请求体大小上限
-	maxLogLines     = 2000                   // 单次返回的日志行数上限
-	defaultLogLines = 200                    // 未指定行数时返回的日志行数
-	streamInterval  = time.Second            // 实时推送两轮之间的间隔
+	tokenCookie        = "tunnelexit_web_token" // 口令校验通过后写入的 Cookie 名
+	readTimeout        = 10 * time.Second       // 读取请求头的超时
+	writeTimeout       = 30 * time.Second       // 写出响应的超时
+	maxConfigBody      = 64 * 1024              // 配置请求体大小上限
+	maxLogLines        = 2000                   // 单次返回的日志行数上限
+	defaultLogLines    = 200                    // 未指定行数时返回的日志行数
+	streamInterval     = time.Second            // 实时推送两轮之间的间隔
+	streamWriteTimeout = 3 * time.Second        // 单轮推送允许的最长写出耗时
 )
 
 // Options 是 Web 界面的启动参数
@@ -203,6 +204,7 @@ func (u *UI) guard(next http.Handler) http.Handler {
 				Value:    token,
 				Path:     "/",
 				HttpOnly: true,
+				SameSite: http.SameSiteLaxMode,
 			})
 		}
 		next.ServeHTTP(w, r)

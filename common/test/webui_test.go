@@ -24,6 +24,7 @@ func clearTunnelEnv(t *testing.T) {
 	names := []string{
 		"TUNNELEXIT_APP_DIR", "TUNNELEXIT_PORT",
 		"TUNNELEXIT_SOCKS_HOST", "TUNNELEXIT_SOCKS_PORT_BASE", "TUNNELEXIT_SOCKS_PORT_COUNT",
+		"TUNNELEXIT_SHARED_PORT",
 		"TUNNELEXIT_POOL_SIZE", "TUNNELEXIT_GEOIP_FILE", "TUNNELEXIT_GEOIP_FILE_V6",
 		"TUNNELEXIT_SERVER", "TUNNELEXIT_CLIENT_ID", "TUNNELEXIT_CLIENT_NAME", "TUNNELEXIT_CLIENT_POOL_SIZE",
 		"TUNNELEXIT_WEB_HOST", "TUNNELEXIT_WEB_PORT", "TUNNELEXIT_WEB_PATH", "TUNNELEXIT_WEB_TOKEN",
@@ -229,7 +230,7 @@ func TestWebUINormalizesSavedConfig(t *testing.T) {
 	appDir := t.TempDir()
 	base := startUI(t, webui.ModeClient, appDir)
 
-	payload := `{"serverHost":"","port":0,"id":"","name":"","poolSize":0}`
+	payload := `{"serverHost":"","port":0,"name":"","poolSize":0}`
 	resp, err := http.Post(base+"/api/config", "application/json", strings.NewReader(payload))
 	if err != nil {
 		t.Fatalf("保存配置失败: %v", err)
@@ -237,6 +238,16 @@ func TestWebUINormalizesSavedConfig(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("保存返回状态码 %d", resp.StatusCode)
+	}
+
+	// 非法客户端 ID 必须拒绝
+	bad, err := http.Post(base+"/api/config", "application/json", strings.NewReader(`{"id":"非法 ID"}`))
+	if err != nil {
+		t.Fatalf("提交非法 ID 失败: %v", err)
+	}
+	bad.Body.Close()
+	if bad.StatusCode != http.StatusBadRequest {
+		t.Fatalf("非法 ID 状态码 %d，期望 400", bad.StatusCode)
 	}
 
 	status, text := getBody(t, base+"/api/config")
@@ -483,34 +494,56 @@ func TestWebUIStreamPushesNodes(t *testing.T) {
 	}
 
 	reader := bufio.NewReader(resp.Body)
-	data := ""
-	for data == "" {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("读取推送内容失败: %v", err)
-		}
-		if strings.HasPrefix(line, "data: ") {
-			data = strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+	next := func() string {
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				t.Fatalf("读取推送内容失败: %v", err)
+			}
+			if strings.HasPrefix(line, "data: ") {
+				return strings.TrimSpace(strings.TrimPrefix(line, "data: "))
+			}
 		}
 	}
 
-	var views []struct {
-		Port      int    `json:"port"`
-		State     string `json:"state"`
-		UpSpeed   int64  `json:"upSpeed"`
-		DownSpeed int64  `json:"downSpeed"`
+	var feed struct {
+		Reset bool `json:"reset"`
+		Nodes []struct {
+			Port      int    `json:"port"`
+			State     string `json:"state"`
+			UpSpeed   int64  `json:"upSpeed"`
+			DownSpeed int64  `json:"downSpeed"`
+		} `json:"nodes"`
+		Removed []int `json:"removed"`
 	}
-	if err := json.Unmarshal([]byte(data), &views); err != nil {
+	data := next()
+	if err := json.Unmarshal([]byte(data), &feed); err != nil {
 		t.Fatalf("解析推送数据失败: %v，原文 %s", err, data)
 	}
-	if len(views) != 1 || views[0].Port != 18080 {
-		t.Fatalf("推送节点不符: %+v", views)
+	if !feed.Reset {
+		t.Fatalf("首帧应推送全量快照: %s", data)
 	}
-	if views[0].UpSpeed != 0 || views[0].DownSpeed != 0 {
-		t.Fatalf("首轮推送速率应为零: %+v", views[0])
+	if len(feed.Nodes) != 1 || feed.Nodes[0].Port != 18080 {
+		t.Fatalf("推送节点不符: %+v", feed.Nodes)
+	}
+	if feed.Nodes[0].UpSpeed != 0 || feed.Nodes[0].DownSpeed != 0 {
+		t.Fatalf("首轮推送速率应为零: %+v", feed.Nodes[0])
 	}
 	if strings.Contains(data, "203.0.113") || strings.Contains(data, "inner-host") {
 		t.Fatalf("推送数据泄露了来源 IP 或客户端名称: %s", data)
+	}
+
+	// 节点未变化时第二轮只推空增量
+	var delta struct {
+		Reset bool          `json:"reset"`
+		Nodes []interface{} `json:"nodes"`
+	}
+	second := next()
+	if err := json.Unmarshal([]byte(second), &delta); err != nil {
+		t.Fatalf("解析增量推送失败: %v，原文 %s", err, second)
+	}
+	if delta.Reset || len(delta.Nodes) != 0 {
+		t.Fatalf("节点未变化时应只推空增量: %s", second)
 	}
 }
 

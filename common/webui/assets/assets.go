@@ -24,6 +24,16 @@ var helperJS string
 //go:embed worldmap.js
 var worldMapJS string
 
+// statusJS 是服务端展示页的前端脚本文件
+//
+//go:embed status.js
+var statusJS string
+
+// clientJS 是客户端配置页的前端脚本文件
+//
+//go:embed client.js
+var clientJS string
+
 // clientPage 是客户端配置管理页模板文件，{{TITLE}} 与 {{BASE}} 为待替换的占位符
 //
 //go:embed client.html
@@ -48,3 +58,9 @@ var StatusPage = statusPage
 
 // WorldMapJS 是服务端展示页的世界底图与落点，已去掉文件首尾空行
 var WorldMapJS = strings.TrimSpace(worldMapJS)
+
+// StatusJS 是服务端展示页的前端脚本，已去掉文件首尾空行
+var StatusJS = strings.TrimSpace(statusJS)
+
+// ClientJS 是客户端配置页的前端脚本，已去掉文件首尾空行
+var ClientJS = strings.TrimSpace(clientJS)
