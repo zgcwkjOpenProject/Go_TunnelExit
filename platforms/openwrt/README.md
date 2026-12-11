@@ -50,13 +50,14 @@ platforms/openwrt/
 
 ## 端口与配置
 
-服务端对外只需要三个端口，路由器通常还要在防火墙上放行；
+服务端对外只需要四个端口，路由器通常还要在防火墙上放行；
 客户端只主动连出服务端的隧道端口，不需在防火墙上开口。
 
 | 端口 | 用途 |
 | --- | --- |
 | 9733 | 隧道端口：客户端登录与预建的空闲连接共用 |
 | 19733+ | SOCKS5 端口：按客户端 ID 与来源 IP 分配并持久化，共 `socks_port_count` 个 |
+| 19732 | 共享入口：给别处的外部程序用，SOCKS5 账号填某客户端的 SOCKS5 端口、密码填该客户端 ID，客户端自己不连这个入口；`shared_port` 设为 0 即关闭 |
 | 9732 | 展示页端口，默认只监听 `127.0.0.1` |
 
 `/etc/config/tunnelexit` 中的值通过环境变量下发给 Go 进程，与
@@ -66,6 +67,7 @@ platforms/openwrt/
 uci set tunnelexit.server.port='9733'
 uci set tunnelexit.server.socks_port_base='20733'
 uci set tunnelexit.server.socks_port_count='200'
+uci set tunnelexit.server.shared_port='20732'
 uci commit tunnelexit
 /etc/init.d/tunnelexit reload
 ```

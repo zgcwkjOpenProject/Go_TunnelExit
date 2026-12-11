@@ -5,6 +5,7 @@ package test
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"strings"
@@ -365,6 +366,194 @@ func TestSocks5ClosesOnClientDisconnect(t *testing.T) {
 	}
 	if reply[1] != 0x00 {
 		t.Fatalf("二次协商应答异常: %v", reply)
+	}
+}
+
+// startSocksAuthServer 在随机端口启动一个要求用户名密码认证的 SOCKS5 服务
+func startSocksAuthServer(t *testing.T, auth socks5.AuthFunc, dial socks5.AuthDialFunc) (string, func()) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听失败: %v", err)
+	}
+	var wait sync.WaitGroup
+	wait.Add(1)
+	go func() {
+		defer wait.Done()
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_ = socks5.HandleAuth(c, auth, dial)
+			}(conn)
+		}
+	}()
+	closer := func() {
+		_ = listener.Close()
+		wait.Wait()
+	}
+	return listener.Addr().String(), closer
+}
+
+// negotiateUserPass 只提供用户名密码方法并完成子协商，认证被拒时返回错误
+func negotiateUserPass(conn net.Conn, user, password string) error {
+	// 方法协商只报用户名密码方式，要求认证的服务端才会选中它
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x02}); err != nil {
+		return err
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	if reply[0] != 0x05 || reply[1] != 0x02 {
+		return fmt.Errorf("方法协商应答异常: %v", reply)
+	}
+	request := []byte{0x01, byte(len(user))}
+	request = append(request, user...)
+	request = append(request, byte(len(password)))
+	request = append(request, password...)
+	if _, err := conn.Write(request); err != nil {
+		return err
+	}
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		return err
+	}
+	if reply[1] != 0x00 {
+		return fmt.Errorf("认证被拒绝，状态码 %d", reply[1])
+	}
+	return nil
+}
+
+// TestSocks5AuthConnectAndRelay 验证认证通过后按账号出网并正常转发数据
+func TestSocks5AuthConnectAndRelay(t *testing.T) {
+	target, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听目标失败: %v", err)
+	}
+	defer target.Close()
+	go func() {
+		for {
+			conn, acceptErr := target.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+	targetPort := target.Addr().(*net.TCPAddr).Port
+
+	auth := func(user, password string) bool {
+		return user == "19734" && password == "client-id"
+	}
+	var seenUser string
+	dial := func(user string, host string, port int) (socks5.Stream, error) {
+		seenUser = user
+		conn, dialErr := net.DialTimeout("tcp", socks5.FormatAddress(host, port), 3*time.Second)
+		if dialErr != nil {
+			return nil, dialErr
+		}
+		return &echoStream{conn: conn}, nil
+	}
+	addr, closeServer := startSocksAuthServer(t, auth, dial)
+	defer closeServer()
+
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("连接 SOCKS5 失败: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if err := negotiateUserPass(conn, "19734", "client-id"); err != nil {
+		t.Fatalf("认证失败: %v", err)
+	}
+	reply, err := socksConnect(conn, "127.0.0.1", targetPort)
+	if err != nil {
+		t.Fatalf("CONNECT 失败: %v", err)
+	}
+	if reply != socks5.ReplySucceeded {
+		t.Fatalf("CONNECT 应答码应为 0，实际 %d", reply)
+	}
+	if seenUser != "19734" {
+		t.Fatalf("拨号时拿到的账号应为 19734，实际 %q", seenUser)
+	}
+
+	message := "共享入口认证转发"
+	if _, err := conn.Write([]byte(message)); err != nil {
+		t.Fatalf("写入失败: %v", err)
+	}
+	echo := make([]byte, len(message))
+	if _, err := io.ReadFull(conn, echo); err != nil {
+		t.Fatalf("读取回显失败: %v", err)
+	}
+	if string(echo) != message {
+		t.Fatalf("回显不一致: 得到 %q，期望 %q", string(echo), message)
+	}
+}
+
+// TestSocks5AuthRejectsWrongPassword 验证密码不正确时回告认证失败且不触发拨号
+func TestSocks5AuthRejectsWrongPassword(t *testing.T) {
+	auth := func(user, password string) bool {
+		return user == "19734" && password == "client-id"
+	}
+	dial := func(user string, host string, port int) (socks5.Stream, error) {
+		t.Fatalf("认证未通过不应拨号: %s:%d", host, port)
+		return nil, nil
+	}
+	addr, closeServer := startSocksAuthServer(t, auth, dial)
+	defer closeServer()
+
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("连接 SOCKS5 失败: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if err := negotiateUserPass(conn, "19734", "wrong-password"); err == nil {
+		t.Fatal("密码不正确时应回告认证失败")
+	}
+	// 认证失败后连接不再继续握手，客户端发出的请求不会得到成功应答
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0, 80}); err != nil {
+		return
+	}
+	answer := make([]byte, 10)
+	if _, err := io.ReadFull(conn, answer); err == nil && answer[1] == socks5.ReplySucceeded {
+		t.Fatal("认证失败后不应返回成功的 CONNECT 应答")
+	}
+}
+
+// TestSocks5AuthRequiresUserPassMethod 验证要求认证的入口拒绝只提供无认证方式的客户端
+func TestSocks5AuthRequiresUserPassMethod(t *testing.T) {
+	auth := func(user, password string) bool { return true }
+	dial := func(user string, host string, port int) (socks5.Stream, error) {
+		return nil, errors.New("不应被调用")
+	}
+	addr, closeServer := startSocksAuthServer(t, auth, dial)
+	defer closeServer()
+
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		t.Fatalf("连接 SOCKS5 失败: %v", err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	if _, err := conn.Write([]byte{0x05, 0x01, 0x00}); err != nil {
+		t.Fatalf("发送协商请求失败: %v", err)
+	}
+	reply := make([]byte, 2)
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("读取协商应答失败: %v", err)
+	}
+	if reply[1] != 0xFF {
+		t.Fatalf("应答应为 0xFF，实际 %d", reply[1])
 	}
 }
 

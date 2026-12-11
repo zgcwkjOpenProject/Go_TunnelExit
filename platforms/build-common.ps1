@@ -76,6 +76,7 @@ function Write-TunnelExitServerConfig {
         [string]$SocksHost = '0.0.0.0',
         [int]$SocksPortBase = 19733,
         [int]$SocksPortCount = 2500,
+        [int]$SharedPort = 19732,
         [int]$PoolSize = 16,
         [int]$NodeKeepDays = 0,
         [string]$WebHost = '127.0.0.1',
@@ -88,6 +89,7 @@ function Write-TunnelExitServerConfig {
         socksHost      = $SocksHost
         socksPortBase  = $SocksPortBase
         socksPortCount = $SocksPortCount
+        sharedPort     = $SharedPort
         poolSize       = $PoolSize
         nodeKeepDays   = $NodeKeepDays
         webHost        = $WebHost

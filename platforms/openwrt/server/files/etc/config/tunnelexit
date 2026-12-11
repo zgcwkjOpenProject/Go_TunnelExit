@@ -12,6 +12,8 @@ config server 'server'
 	option socks_port_base '19733'
 	# 按客户端 ID 分配的 SOCKS5 端口数量，范围用满时拒绝新客户端接入
 	option socks_port_count '2500'
+	# 共享 SOCKS5 入口端口，一个端口服务全部客户端，账号填客户端端口、密码填客户端 ID，设为 0 则关闭
+	option shared_port '19732'
 	# 每个客户端维持的空闲连接数
 	option pool_size '16'
 	# 展示页监听地址，改成 0.0.0.0 后才能从局域网访问根路径

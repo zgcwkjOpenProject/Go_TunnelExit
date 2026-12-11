@@ -40,6 +40,12 @@ func main() {
 		cfg.Port)
 	app.Logf("server", "端口：隧道端口 %d 供客户端登录并预建空闲连接，SOCKS5 端口在 %d-%d 范围内按客户端 ID 与来源 IP 分配，监听地址 %s，空闲连接数 %d",
 		cfg.Port, cfg.SocksPortBase, cfg.SocksPortBase+cfg.SocksPortCount-1, cfg.SocksHost, cfg.PoolSize)
+	if cfg.SharedPort > 0 {
+		app.Logf("server", "共享入口：%s:%d 一个端口服务全部客户端，外部程序在 SOCKS5 认证里填「账号=客户端的 SOCKS5 端口、密码=客户端 ID」即可借该客户端出网",
+			cfg.SocksHost, cfg.SharedPort)
+	} else {
+		app.Logf("server", "共享入口已关闭，外部程序只能按各客户端分配的端口接入；用 sharedPort 或 TUNNELEXIT_SHARED_PORT 指定端口即可开启")
+	}
 	app.Logf("server", "规则：同一客户端 ID 只接受原来源 IP 重连，旧会话仍在线时来自其他地址的同 ID 登录会被拒绝，空闲数据连接也必须与该地址一致")
 	app.Logf("server", "文件：配置 %s，节点记录 %s，日志 %s",
 		configPath, filepath.Join(appDir, app.ClientsStoreFile), app.LogSummary(logPath))

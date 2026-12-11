@@ -13,6 +13,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -451,6 +452,120 @@ func dialSocks5(socksPort int, host string, port int) (net.Conn, error) {
 		return nil, err
 	}
 	reply, err := socksConnect(conn, host, port)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	if reply != 0x00 {
+		_ = conn.Close()
+		return nil, fmt.Errorf("CONNECT 被拒绝，应答码 %d", reply)
+	}
+	return conn, nil
+}
+
+// TestEndToEndSharedSocksPort 验证共享入口按「账号=客户端端口、密码=客户端 ID」认证后借客户端出网
+func TestEndToEndSharedSocksPort(t *testing.T) {
+	targetHost, targetPort, stopTarget := startEchoTarget(t)
+	defer stopTarget()
+
+	root := t.TempDir()
+	serverDir := filepath.Join(root, "server")
+	socksBase := freePortRange(t, testSocksPortCount)
+	port := freePortOutsideRange(t, socksBase, testSocksPortCount)
+	// 共享入口既不能与隧道端口重合，也不放进 SOCKS5 端口范围里，避免占用客户端端口
+	sharedPort := 0
+	for attempt := 0; attempt < 50 && sharedPort == 0; attempt++ {
+		candidate := freePort(t)
+		if candidate != port && (candidate < socksBase || candidate >= socksBase+testSocksPortCount) {
+			sharedPort = candidate
+		}
+	}
+	if sharedPort == 0 {
+		t.Fatal("未找到可用的共享入口端口")
+	}
+
+	cfg := testServerConfig(port, socksBase)
+	cfg.SharedPort = sharedPort
+	certificate, publicKey := testKeyPair(t, serverDir)
+	instance := server.New(cfg, serverDir, certificate)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := instance.Start(ctx); err != nil {
+		t.Fatalf("启动服务端失败: %v", err)
+	}
+	defer instance.Stop()
+
+	clientID := app.NewClientID()
+	node := client.New(testClientConfig("127.0.0.1", port, clientID, "e2e-shared", publicKey))
+	clientErr := make(chan error, 1)
+	go func() { clientErr <- node.Run(ctx) }()
+	defer func() {
+		cancel()
+		select {
+		case <-clientErr:
+		case <-time.After(5 * time.Second):
+		}
+	}()
+
+	status, err := waitForNode(instance, clientID, 20*time.Second)
+	if err != nil {
+		t.Fatalf("客户端未接入: %v", err)
+	}
+	if err := waitForPort(sharedPort, 15*time.Second); err != nil {
+		t.Fatalf("共享入口端口 %d 未就绪: %v", sharedPort, err)
+	}
+
+	// 账号是分配给该客户端的端口，密码是客户端 ID
+	conn, err := dialSharedSocks(sharedPort, strconv.Itoa(status.Port), clientID, targetHost, targetPort)
+	if err != nil {
+		t.Fatalf("经共享入口出网失败: %v", err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	message := []byte("shared-entry-ok")
+	if _, err := conn.Write(message); err != nil {
+		t.Fatalf("写入失败: %v", err)
+	}
+	echo := make([]byte, len(message))
+	if _, err := io.ReadFull(conn, echo); err != nil {
+		t.Fatalf("读取回显失败: %v", err)
+	}
+	if !bytes.Equal(echo, message) {
+		t.Fatalf("回显不一致: %q", echo)
+	}
+	_ = conn.Close()
+
+	// 密码不对与账号不是已分配端口都必须被拒绝，不能借用任何客户端出网
+	if _, err := dialSharedSocks(sharedPort, strconv.Itoa(status.Port), "not-the-client-id", targetHost, targetPort); err == nil {
+		t.Fatal("密码不是该客户端 ID 时不应允许出网")
+	}
+	if _, err := dialSharedSocks(sharedPort, "1", clientID, targetHost, targetPort); err == nil {
+		t.Fatal("账号不是已分配的 SOCKS5 端口时不应允许出网")
+	}
+
+	// 共享入口上的流量同样归属该客户端
+	deadline := time.Now().Add(15 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, item := range instance.Nodes() {
+			if item.ID == clientID && item.Up >= uint64(len(message)) && item.Down >= uint64(len(message)) {
+				return
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("共享入口的流量没有计入该客户端的记录")
+}
+
+// dialSharedSocks 在共享入口上完成账号密码认证与 CONNECT 请求
+func dialSharedSocks(sharedPort int, user, password, host string, targetPort int) (net.Conn, error) {
+	conn, err := net.DialTimeout("tcp", net.JoinHostPort("127.0.0.1", fmt.Sprint(sharedPort)), 10*time.Second)
+	if err != nil {
+		return nil, err
+	}
+	if err := negotiateUserPass(conn, user, password); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	reply, err := socksConnect(conn, host, targetPort)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

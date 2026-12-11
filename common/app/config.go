@@ -26,17 +26,19 @@ const (
 	DefaultGeoIPFile   = "ip2region_v4.xdb" // IPv4 离线归属地库
 	DefaultGeoIPFileV6 = "ip2region_v6.xdb" // IPv6 离线归属地库
 	clientIDBytes      = 8                  // 客户端唯一 ID 的随机字节数
+	maxClientIDLength  = 64                 // 客户端唯一 ID 的长度上限
 )
 
 // 默认监听与端口分配参数
 const (
-	DefaultTunnelPort     = 9733 // 隧道端口，登录与预建空闲连接共用
-	DefaultSocksHost      = "0.0.0.0"
-	DefaultSocksPortBase  = 19733 // SOCKS5 端口范围起点，与服务端自身监听端口错开
-	DefaultSocksPortCount = 2500  // SOCKS5 端口范围容量，按客户端逐一固定分配
-	DefaultPoolSize       = 16
-	MaxPoolSize           = 256
-	MaxSocksPort          = 65535
+	DefaultTunnelPort     = 9733        // 隧道端口，登录与预建空闲连接共用
+	DefaultSocksHost      = "0.0.0.0"   // SOCKS5 监听地址，独立端口与共享入口共用
+	DefaultSocksPortBase  = 19733       // SOCKS5 端口范围起点，与服务端自身监听端口错开
+	DefaultSocksPortCount = 2500        // SOCKS5 端口范围容量，按客户端逐一固定分配
+	DefaultSharedPort     = 19732       // 共享 SOCKS5 入口端口，落在端口范围之外，零表示关闭
+	DefaultPoolSize       = 16          // 每个客户端要求维持的空闲连接数
+	MaxPoolSize           = 256         // 空闲连接数上限，超过后按上限处理
+	MaxSocksPort          = 65535       // 可分配的端口号上限，端口范围不得越过
 	DefaultWebHost        = "127.0.0.1" // 界面默认只对本机开放
 	DefaultServerWebPort  = 9732        // 服务端展示页端口
 	DefaultClientWebPort  = 7003        // 客户端配置页端口，与前者错开以便同机运行
@@ -62,6 +64,7 @@ type ServerConfig struct {
 	SocksHost      string `json:"socksHost"`      // SOCKS5 端口监听地址
 	SocksPortBase  int    `json:"socksPortBase"`  // 客户端 SOCKS5 端口范围的起始端口
 	SocksPortCount int    `json:"socksPortCount"` // SOCKS5 端口范围容量，用满后拒绝新客户端
+	SharedPort     int    `json:"sharedPort"`     // 共享 SOCKS5 入口端口，全部客户端共用，零表示不开启
 	PoolSize       int    `json:"poolSize"`       // 每个客户端要求维持的空闲连接数
 	NodeKeepDays   int    `json:"nodeKeepDays"`   // 节点记录保留天数，超过该天数未在线的记录会被清理
 	WebHost        string `json:"webHost"`        // 节点展示页监听地址，改成 0.0.0.0 后可从其他机器打开
@@ -134,6 +137,7 @@ func DefaultServerConfig() ServerConfig {
 		SocksHost:      DefaultSocksHost,
 		SocksPortBase:  DefaultSocksPortBase,
 		SocksPortCount: DefaultSocksPortCount,
+		SharedPort:     DefaultSharedPort,
 		PoolSize:       DefaultPoolSize,
 		NodeKeepDays:   DefaultNodeKeepDays,
 		WebHost:        DefaultWebHost,
@@ -177,6 +181,11 @@ func applyServerEnv(cfg *ServerConfig) {
 	if value := strings.TrimSpace(os.Getenv("TUNNELEXIT_SOCKS_PORT_COUNT")); value != "" {
 		if count, err := strconv.Atoi(value); err == nil {
 			cfg.SocksPortCount = count
+		}
+	}
+	if value := strings.TrimSpace(os.Getenv("TUNNELEXIT_SHARED_PORT")); value != "" {
+		if port, err := strconv.Atoi(value); err == nil {
+			cfg.SharedPort = port
 		}
 	}
 	if value := strings.TrimSpace(os.Getenv("TUNNELEXIT_POOL_SIZE")); value != "" {
@@ -276,6 +285,13 @@ func normalizeServerConfig(cfg *ServerConfig) {
 	if limit := MaxSocksPort - cfg.SocksPortBase + 1; cfg.SocksPortCount > limit {
 		cfg.SocksPortCount = limit
 	}
+	// 零表示关闭共享入口，非法取值退回默认端口；与隧道端口重合时两个监听必然冲突，直接关闭
+	if cfg.SharedPort < 0 || cfg.SharedPort > MaxSocksPort {
+		cfg.SharedPort = DefaultSharedPort
+	}
+	if cfg.SharedPort == cfg.Port {
+		cfg.SharedPort = 0
+	}
 	cfg.PoolSize = NormalizePoolSize(cfg.PoolSize)
 	cfg.NodeKeepDays = normalizeNodeKeepDays(cfg.NodeKeepDays)
 	normalizeWebField(&cfg.WebHost, &cfg.WebPort, DefaultServerWebPort)
@@ -366,6 +382,24 @@ func NewClientID() string {
 		return fmt.Sprintf("%0*x", clientIDBytes*2, time.Now().UnixNano())
 	}
 	return hex.EncodeToString(buf)
+}
+
+// ValidClientID 判断客户端 ID 是否合法，客户端与服务端共用同一套规则
+func ValidClientID(id string) bool {
+	if id == "" || len(id) > maxClientIDLength {
+		return false
+	}
+	for _, char := range id {
+		switch {
+		case char >= '0' && char <= '9':
+		case char >= 'a' && char <= 'z':
+		case char >= 'A' && char <= 'Z':
+		case char == '-' || char == '_':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // EnsureClientID 保证客户端 ID 已落盘，避免每次启动生成新 ID 导致端口变化

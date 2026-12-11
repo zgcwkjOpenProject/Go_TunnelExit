@@ -5,6 +5,7 @@
 package server
 
 import (
+	"crypto/subtle"
 	"errors"
 	"io"
 	"net"
@@ -48,6 +49,8 @@ type ClientSession struct {
 	notify        chan struct{}          // 出网请求等待连接的广播信号，唤醒时关闭并重建
 	activeStreams atomic.Int64           // 正在转发的隧道流数量
 	totalStreams  atomic.Uint64          // 会话累计处理的隧道流数量
+	pendingUp     atomic.Uint64          // 尚未写进节点记录的累计上行字节数
+	pendingDown   atomic.Uint64          // 尚未写进节点记录的累计下行字节数
 	lastPongNano  atomic.Int64           // 最近一次心跳应答时间
 	closeOnce     sync.Once              // 保证会话只关闭一次
 	closed        chan struct{}          // 在会话关闭时关闭
@@ -138,9 +141,27 @@ func (c *ClientSession) State() app.NodeState {
 	return app.NodeStateOnline
 }
 
-// AddTraffic 把双向流量增量实时计入本客户端的持久化记录
+// AddTraffic 累加双向流量增量，由 flushTraffic 周期写进节点记录
 func (c *ClientSession) AddTraffic(up, down uint64) {
+	// 只做原子累加，不抢节点记录的全局锁
+	c.pendingUp.Add(up)
+	c.pendingDown.Add(down)
+}
+
+// flushTraffic 把累积的流量增量写进节点记录
+func (c *ClientSession) flushTraffic() {
+	up := c.pendingUp.Swap(0)
+	down := c.pendingDown.Swap(0)
+	if up == 0 && down == 0 {
+		return
+	}
 	c.server.store.AddTraffic(c.id, up, down)
+}
+
+// MatchClientID 用常量时间比较共享入口提交的密码与客户端 ID
+func (c *ClientSession) MatchClientID(password string) bool {
+	// 逐个字节固定耗时，避免按响应时间逐位猜出客户端 ID
+	return subtle.ConstantTimeCompare([]byte(password), []byte(c.id)) == 1
 }
 
 // run 读取控制连接上的帧直到连接结束

@@ -126,10 +126,10 @@ sudo synopkg status tunnelexit-client
 journalctl -u pkguser-tunnelexit-client -n 80
 ```
 
-服务端默认监听：隧道端口 9733、SOCKS5 端口从 19733 起分配。隧道端口只接受 TLS 连接，
+服务端默认监听：隧道端口 9733、SOCKS5 端口从 19733 起分配、共享入口 19732（供别处的外部程序借用某个客户端的网络，SOCKS5 账号填该客户端的 SOCKS5 端口、密码填它的客户端 ID，客户端自己不连这个入口，设 `sharedPort` 为 0 即关闭）。隧道端口只接受 TLS 连接，
 首次启动会在套件目录的 `keys/` 里生成 `private_key.pem`、`server.crt` 与 `public_key.pem`，
 把 `public_key.pem` 的整份内容填进客户端即可，未填写或填错都会连不上。若与 NAS 上已有服务冲突，
-修改 `server.json` 中的 `port`、`socksPortBase`、`socksPortCount` 后重启套件即可。
+修改 `server.json` 中的 `port`、`socksPortBase`、`socksPortCount`、`sharedPort` 后重启套件即可。
 
 客户端安装后需要把 `client.json` 的 `serverHost` 改成服务端地址并把 `serverKey` 填成服务端 `keys/public_key.pem` 里的公钥（多行文本，JSON 里换行写成 `\n`），既能直接改文件，也可以点击 DSM 桌面上的
 TunnelExit 图标打开配置管理页修改，在配置页里保存后立即生效、无需重启套件（直接改文件仍需重启套件）；客户端唯一 ID 由程序首次运行时生成并写回同一文件。

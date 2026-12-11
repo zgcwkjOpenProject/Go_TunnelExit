@@ -26,9 +26,10 @@ import (
 
 // 服务端运行参数
 const (
-	loginTimeout      = 15 * time.Second // 客户端登录帧的读取超时
-	heartbeatInterval = 30 * time.Second // 向客户端发送心跳的间隔
-	heartbeatTimeout  = 90 * time.Second // 连续未收到心跳应答后判定客户端离线的时长
+	loginTimeout         = 15 * time.Second // 客户端登录帧的读取超时
+	heartbeatInterval    = 30 * time.Second // 向客户端发送心跳的间隔
+	heartbeatTimeout     = 90 * time.Second // 连续未收到心跳应答后判定客户端离线的时长
+	trafficFlushInterval = 1 * time.Second  // 汇总流量增量的间隔
 )
 
 // ErrServerClosed 表示服务端已停止，不再接受新请求
@@ -55,6 +56,7 @@ type Server struct {
 	listeners map[int]*clientListener   // 按端口保存 SOCKS5 监听
 	streamSeq atomic.Uint64             // 分配全局唯一的隧道流标识
 	listener  net.Listener              // 隧道端口监听，承载登录与空闲数据连接
+	shared    net.Listener              // 共享 SOCKS5 入口监听，未开启时为 nil
 	closed    atomic.Bool               // 标记服务端是否已停止
 }
 
@@ -109,6 +111,12 @@ func (s *Server) Start(ctx context.Context) error {
 	app.Logf("server", "隧道端口已监听 %s 并启用 TLS，SOCKS5 端口范围 %d-%d",
 		addr, s.cfg.SocksPortBase, s.cfg.SocksPortBase+s.cfg.SocksPortCount-1)
 
+	// 共享入口把全部客户端收在同一个端口上，靠账号密码决定这条请求交给哪个客户端出网
+	if err := s.startShared(); err != nil {
+		_ = plain.Close()
+		return err
+	}
+
 	// 启动时先按保留天数清理长期未在线的记录，再开始接受客户端
 	s.pruneNodes(time.Now())
 	s.saveNodes()
@@ -119,6 +127,28 @@ func (s *Server) Start(ctx context.Context) error {
 	return nil
 }
 
+// startShared 按配置开启共享 SOCKS5 入口，零端口表示不开启
+func (s *Server) startShared() error {
+	if s.cfg.SharedPort <= 0 {
+		app.Logf("server", "共享 SOCKS5 入口未开启，外部程序只能按各客户端分配的端口接入")
+		return nil
+	}
+	addr := net.JoinHostPort(s.cfg.SocksHost, strconv.Itoa(s.cfg.SharedPort))
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return fmt.Errorf("监听共享 SOCKS5 入口 %s 失败: %w", addr, err)
+	}
+	s.shared = listener
+	// 共享入口不加密，身份只由 SOCKS5 用户名密码决定：账号是服务端分配给某客户端的 SOCKS5 端口，密码是该客户端的 ID
+	app.Logf("server", "共享 SOCKS5 入口已监听 %s：别处的外部程序在这里填「账号=某客户端的 SOCKS5 端口、密码=该客户端 ID」即可经该客户端出网，客户端自己不连这个入口", addr)
+	if s.cfg.SharedPort >= s.cfg.SocksPortBase && s.cfg.SharedPort < s.cfg.SocksPortBase+s.cfg.SocksPortCount {
+		app.Logf("server", "提醒：共享入口端口 %d 落在 SOCKS5 端口范围 %d-%d 内，已被入口占用，不会再分配给客户端",
+			s.cfg.SharedPort, s.cfg.SocksPortBase, s.cfg.SocksPortBase+s.cfg.SocksPortCount-1)
+	}
+	go s.acceptLoop(listener, s.handleSharedSocks)
+	return nil
+}
+
 // Stop 关闭全部监听与客户端会话
 func (s *Server) Stop() {
 	if !s.closed.CompareAndSwap(false, true) {
@@ -126,6 +156,9 @@ func (s *Server) Stop() {
 	}
 	if s.listener != nil {
 		_ = s.listener.Close()
+	}
+	if s.shared != nil {
+		_ = s.shared.Close()
 	}
 	s.mu.Lock()
 	sessions := make([]*ClientSession, 0, len(s.sessions))
@@ -203,7 +236,7 @@ func (s *Server) handleLogin(conn net.Conn, frame protocol.Frame) {
 		_ = conn.Close()
 		return
 	}
-	if !validClientID(request.ClientID) {
+	if !app.ValidClientID(request.ClientID) {
 		s.writeLoginResult(conn, protocol.LoginResult{OK: false, Error: "客户端缺少合法的唯一 ID，请升级客户端"})
 		app.Logf("server", "客户端 %s 缺少合法的唯一 ID，已拒绝登录", request.Name)
 		_ = conn.Close()
@@ -218,10 +251,11 @@ func (s *Server) handleLogin(conn net.Conn, frame protocol.Frame) {
 		return
 	}
 	result := protocol.LoginResult{
-		OK:        true,
-		ClientID:  session.id,
-		SocksPort: session.socksPort,
-		PoolSize:  s.cfg.PoolSize,
+		OK:         true,
+		ClientID:   session.id,
+		SocksPort:  session.socksPort,
+		SharedPort: s.cfg.SharedPort,
+		PoolSize:   s.cfg.PoolSize,
 	}
 	if err := s.writeLoginResult(conn, result); err != nil {
 		app.Logf("server", "下发登录结果失败: %v", err)
@@ -230,26 +264,11 @@ func (s *Server) handleLogin(conn net.Conn, frame protocol.Frame) {
 	}
 	app.Logf("server", "客户端 %s 已连接，ID %s，来源 %s，SOCKS5 端口 %d",
 		session.name, session.id, session.clientIP, session.socksPort)
+	if s.cfg.SharedPort > 0 {
+		app.Logf("server", "对外可告诉别处：连共享入口 %d，SOCKS5 账号填 %d、密码填上面的客户端 ID，就能借用该客户端的网络出网",
+			s.cfg.SharedPort, session.socksPort)
+	}
 	session.run()
-}
-
-// validClientID 校验客户端 ID 是否合法，避免异常取值写进端口记录
-func validClientID(id string) bool {
-	// 客户端 ID 由客户端自身生成，服务端只做长度与字符范围检查
-	if id == "" || len(id) > 64 {
-		return false
-	}
-	for _, char := range id {
-		switch {
-		case char >= '0' && char <= '9':
-		case char >= 'a' && char <= 'z':
-		case char >= 'A' && char <= 'Z':
-		case char == '-' || char == '_':
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // writeLoginResult 向客户端回告登录结果
@@ -309,6 +328,8 @@ func (s *Server) register(conn net.Conn, request protocol.LoginRequest) (*Client
 	s.sessions[id] = session
 	s.listeners[port] = &clientListener{port: port, listener: listener, clientID: id}
 	s.mu.Unlock()
+	// 登录时刷新最近在线时间
+	s.store.Touch(id, time.Now())
 	s.saveNodes()
 	closeSessions(stale)
 	go s.serveSocks(listener, session)
@@ -342,12 +363,12 @@ func (s *Server) serveSocks(listener net.Listener, session *ClientSession) {
 	}
 }
 
-// handleSocks 处理一条 SOCKS5 连接并把出网请求交给对应客户端
+// handleSocks 处理一条独立端口上的 SOCKS5 连接并把出网请求交给对应客户端
 func (s *Server) handleSocks(conn net.Conn, session *ClientSession) {
 	// 外部客户端与目标之间的双向数据都经过这条连接，因此在这里统计双向流量
 	remote := conn.RemoteAddr().String()
-	// 流量随读写实时计入，展示页按秒差分的即时速率才能在连接存续期间保持连续
-	traffic := &trafficConn{Conn: conn, session: session}
+	traffic := &trafficConn{Conn: conn}
+	traffic.session.Store(session)
 	err := socks5.Handle(traffic, session.Dial)
 	_ = conn.Close()
 	if err != nil {
@@ -355,17 +376,69 @@ func (s *Server) handleSocks(conn net.Conn, session *ClientSession) {
 	}
 }
 
+// handleSharedSocks 处理一条共享入口上的 SOCKS5 连接，按账号密码路由到对应客户端
+func (s *Server) handleSharedSocks(conn net.Conn) {
+	remote := conn.RemoteAddr().String()
+	traffic := &trafficConn{Conn: conn}
+	// 认证与拨号都在同一条连接的协程里同步执行，会话在这里只做一次传递
+	var session *ClientSession
+	auth := func(user, password string) bool {
+		candidate := s.sessionBySocksPort(user)
+		// 账号是端口、密码是客户端 ID，两者都对上才允许借用该客户端出网
+		if candidate == nil || !candidate.MatchClientID(password) {
+			return false
+		}
+		session = candidate
+		return true
+	}
+	dial := func(_ string, host string, port int) (socks5.Stream, error) {
+		current := session
+		if current == nil {
+			return nil, &socks5.ReplyError{Reply: socks5.ReplyGeneralFailure, Err: errors.New("共享入口没有解析出可用客户端")}
+		}
+		traffic.session.Store(current)
+		return current.Dial(host, port)
+	}
+	err := socks5.HandleAuth(traffic, auth, dial)
+	_ = conn.Close()
+	if err != nil {
+		if session != nil {
+			app.Logf("server", "共享入口上客户端 %s 的 SOCKS5 请求 %s 结束: %v", session.name, remote, err)
+			return
+		}
+		app.Logf("server", "共享入口的 SOCKS5 请求 %s 结束: %v", remote, err)
+	}
+}
+
+// sessionBySocksPort 按账号里的端口号查找在线会话，端口未分配或已下线时返回 nil
+func (s *Server) sessionBySocksPort(user string) *ClientSession {
+	port, err := strconv.Atoi(strings.TrimSpace(user))
+	if err != nil || port <= 0 || port > 65535 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	item, ok := s.listeners[port]
+	if !ok {
+		return nil
+	}
+	return s.sessions[item.clientID]
+}
+
 // trafficConn 包装对外 SOCKS5 连接并统计双向流量
 type trafficConn struct {
-	net.Conn                // 原始连接
-	session  *ClientSession // 流量归属的客户端会话
+	net.Conn                               // 原始连接
+	session  atomic.Pointer[ClientSession] // 流量归属的客户端会话，共享入口在认证通过后才确定
 }
 
 // Read 读取外部客户端数据并把上行字节数实时计入
 func (t *trafficConn) Read(buffer []byte) (int, error) {
 	read, err := t.Conn.Read(buffer)
 	if read > 0 {
-		t.session.AddTraffic(uint64(read), 0)
+		// 共享入口在认证前还没有归属会话，这段字节不计入任何客户端
+		if session := t.session.Load(); session != nil {
+			session.AddTraffic(uint64(read), 0)
+		}
 	}
 	return read, err
 }
@@ -374,7 +447,9 @@ func (t *trafficConn) Read(buffer []byte) (int, error) {
 func (t *trafficConn) Write(buffer []byte) (int, error) {
 	written, err := t.Conn.Write(buffer)
 	if written > 0 {
-		t.session.AddTraffic(0, uint64(written))
+		if session := t.session.Load(); session != nil {
+			session.AddTraffic(0, uint64(written))
+		}
 	}
 	return written, err
 }
@@ -491,6 +566,8 @@ func (s *Server) release(session *ClientSession) {
 			session.name, session.id, session.socksPort)
 	}
 	s.mu.Unlock()
+	// 断开前补一次流量汇总
+	session.flushTraffic()
 	s.store.Touch(session.id, time.Now())
 	s.saveNodes()
 }
@@ -523,13 +600,10 @@ func (s *Server) ActiveClientCount() int {
 // Nodes 汇总全部节点状态，供节点展示页展示在线、建立中与离线节点
 func (s *Server) Nodes() []app.NodeStatus {
 	// 返回结果含来源 IP 与名称，属于可识别数据，公开接口必须只取其匿名字段
+	// 先汇总流量增量
+	s.flushTraffic()
 	records := s.store.Snapshot()
-	s.mu.Lock()
-	sessions := make([]*ClientSession, 0, len(s.sessions))
-	for _, session := range s.sessions {
-		sessions = append(sessions, session)
-	}
-	s.mu.Unlock()
+	sessions := s.activeSessions()
 
 	// 先按持久化记录铺开，再用手上的会话覆盖在线状态，两类节点都能出现
 	byID := make(map[string]app.NodeStatus, len(records)+len(sessions))
@@ -557,7 +631,7 @@ func (s *Server) Nodes() []app.NodeStatus {
 		status.State = session.State()
 		status.ActiveStreams = session.ActiveStreams()
 		status.TotalStreams = session.TotalStreams()
-		status.LastSeen = time.Now()
+		// 最近在线时间沿用记录值
 		byID[session.id] = status
 	}
 	statuses := make([]app.NodeStatus, 0, len(byID))
@@ -609,26 +683,28 @@ func isPrivateAddress(address string) bool {
 	return ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified()
 }
 
-// maintain 周期检查心跳并回收超时会话
+// maintain 周期检查心跳、回收超时会话并落盘流量增量
 func (s *Server) maintain(ctx context.Context) {
-	ticker := time.NewTicker(heartbeatInterval)
-	defer ticker.Stop()
+	heartbeat := time.NewTicker(heartbeatInterval)
+	defer heartbeat.Stop()
+	flush := time.NewTicker(trafficFlushInterval)
+	defer flush.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case <-flush.C:
 			if s.closed.Load() {
 				return
 			}
-			s.mu.Lock()
-			sessions := make([]*ClientSession, 0, len(s.sessions))
-			for _, session := range s.sessions {
-				sessions = append(sessions, session)
+			// 按同一周期汇总流量增量
+			s.flushTraffic()
+		case <-heartbeat.C:
+			if s.closed.Load() {
+				return
 			}
-			s.mu.Unlock()
 			now := time.Now()
-			for _, session := range sessions {
+			for _, session := range s.activeSessions() {
 				if now.Sub(session.lastPong()) > heartbeatTimeout {
 					app.Logf("server", "客户端 %s 心跳超时，主动断开", session.name)
 					session.Close()
@@ -648,5 +724,23 @@ func (s *Server) maintain(ctx context.Context) {
 				app.Logf("server", "保存节点记录失败: %v", err)
 			}
 		}
+	}
+}
+
+// activeSessions 返回当前在线会话的快照
+func (s *Server) activeSessions() []*ClientSession {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	sessions := make([]*ClientSession, 0, len(s.sessions))
+	for _, session := range s.sessions {
+		sessions = append(sessions, session)
+	}
+	return sessions
+}
+
+// flushTraffic 把各会话累积的流量增量写进节点记录
+func (s *Server) flushTraffic() {
+	for _, session := range s.activeSessions() {
+		session.flushTraffic()
 	}
 }
