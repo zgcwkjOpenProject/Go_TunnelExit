@@ -29,9 +29,12 @@ func classifyDialError(err error) string {
 	if err == nil {
 		return ""
 	}
-	// 域名解析失败归为地址不可达，SOCKS5 客户端可据此换用其他出口
+	// 域名解析失败归为地址不可达，解析超时单独归为超时
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
+		if dnsErr.IsTimeout {
+			return protocol.ReasonTimeout
+		}
 		return protocol.ReasonUnreachable
 	}
 	if errors.Is(err, syscall.ECONNREFUSED) {

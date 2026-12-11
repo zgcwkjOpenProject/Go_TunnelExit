@@ -11,6 +11,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 // xdb 固定布局参数
@@ -108,7 +109,7 @@ func contains(parts []string, value string) bool {
 // Database 是一份只读的离线归属地库，只覆盖 IPv4 与 IPv6 中的一个版本
 type Database struct {
 	path        string                  // 数据文件路径，仅用于错误提示
-	file        *os.File                // 打开的数据文件，ReadAt 支持并发读取，关闭后置空
+	file        atomic.Pointer[os.File] // 数据文件，关闭后置空
 	ipVersion   uint16                  // 这份数据覆盖的 IP 版本，决定地址长度与段边界存放顺序
 	addressSize int                     // 地址字节数
 	segmentSize int                     // 段索引单项长度
@@ -161,7 +162,8 @@ func Open(path string) (*Database, error) {
 	if header.Structure == structureWithIPVersion {
 		version = header.IPVersion
 	}
-	database := &Database{path: path, file: file, ipVersion: version, cache: make(map[string]cachedRegion)}
+	database := &Database{path: path, ipVersion: version, cache: make(map[string]cachedRegion)}
+	database.file.Store(file)
 	switch version {
 	case ipVersionIPv4:
 		database.addressSize = net.IPv4len
@@ -194,18 +196,20 @@ func (d *Database) Path() string {
 
 // Close 关闭数据文件，重复调用不再产生错误
 func (d *Database) Close() error {
-	if d == nil || d.file == nil {
+	if d == nil {
 		return nil
 	}
-	err := d.file.Close()
-	// 关闭后置空，避免重复关闭报错，也让并发的查询直接按未收录处理
-	d.file = nil
-	return err
+	// 取出并置空句柄，重复关闭直接返回
+	file := d.file.Swap(nil)
+	if file == nil {
+		return nil
+	}
+	return file.Close()
 }
 
 // Lookup 查询地址的归属地，地址不属于这份数据覆盖的版本或未收录时返回 false
 func (d *Database) Lookup(address string) (Region, bool) {
-	if d == nil || d.file == nil {
+	if d == nil || d.file.Load() == nil {
 		return Region{}, false
 	}
 	parsed := net.ParseIP(address)
@@ -249,9 +253,14 @@ func (d *Database) remember(key string, region Region, found bool) {
 
 // search 用向量索引定位段索引区间，再二分查找地址所在的段
 func (d *Database) search(ip net.IP) (Region, bool) {
+	// 关闭可能发生在查询过程中，取一次句柄后全程复用
+	file := d.file.Load()
+	if file == nil {
+		return Region{}, false
+	}
 	index := make([]byte, vectorIndexSize)
 	indexOffset := int64(headerSize + (int(ip[0])*vectorIndexCols+int(ip[1]))*vectorIndexSize)
-	if _, err := d.file.ReadAt(index, indexOffset); err != nil {
+	if _, err := file.ReadAt(index, indexOffset); err != nil {
 		return Region{}, false
 	}
 	start := int64(binary.LittleEndian.Uint32(index))
@@ -270,7 +279,7 @@ func (d *Database) search(ip net.IP) (Region, bool) {
 	high := count - 1
 	for low <= high {
 		middle := (low + high) / 2
-		if _, err := d.file.ReadAt(segment, start+int64(middle*d.segmentSize)); err != nil {
+		if _, err := file.ReadAt(segment, start+int64(middle*d.segmentSize)); err != nil {
 			return Region{}, false
 		}
 		if d.compareBounds(ip, segment[0:d.addressSize]) < 0 {
@@ -288,7 +297,7 @@ func (d *Database) search(ip net.IP) (Region, bool) {
 		}
 		pointer := int64(binary.LittleEndian.Uint32(segment[lengthOffset+2 : lengthOffset+6]))
 		data := make([]byte, length)
-		if _, err := d.file.ReadAt(data, pointer); err != nil {
+		if _, err := file.ReadAt(data, pointer); err != nil {
 			return Region{}, false
 		}
 		return Parse(string(data)), true
@@ -317,6 +326,7 @@ func (d *Database) compareBounds(ip net.IP, stored []byte) int {
 
 // Library 是归属地库集合，按地址族分别持有一份 IPv4 与 IPv6 数据文件
 type Library struct {
+	mu sync.RWMutex // 保护 v4 与 v6
 	// v4 是 IPv4 库，未装载时为 nil
 	v4 *Database
 	// v6 是 IPv6 库，未装载时为 nil
@@ -330,11 +340,12 @@ func NewLibrary() *Library {
 
 // Load 打开一份数据文件并按它覆盖的 IP 版本归档，同一版本重复装载时报错
 func (l *Library) Load(path string) error {
-	// 重复装载只提示不覆盖，避免把先装载的库换掉后两个版本落进同一份数据
 	database, err := Open(path)
 	if err != nil {
 		return err
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	if database.ipVersion == ipVersionIPv6 {
 		if l.v6 != nil {
 			_ = database.Close()
@@ -360,6 +371,8 @@ func (l *Library) Lookup(address string) (Region, bool) {
 	if parsed == nil {
 		return Region{}, false
 	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	if parsed.To4() != nil {
 		return l.v4.Lookup(address)
 	}
@@ -371,6 +384,8 @@ func (l *Library) Paths() []string {
 	if l == nil {
 		return nil
 	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
 	paths := make([]string, 0, 2)
 	if l.v4 != nil {
 		paths = append(paths, l.v4.Path())
@@ -386,6 +401,8 @@ func (l *Library) Close() error {
 	if l == nil {
 		return nil
 	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	v4Err := l.v4.Close()
 	v6Err := l.v6.Close()
 	l.v4 = nil

@@ -470,18 +470,20 @@ func (c *ClientSession) promoteMux(conn net.Conn, streamID uint64) (socks5.Strea
 
 // openMuxStream 在复用载体上发起一条隧道流并等待客户端回告
 func (c *ClientSession) openMuxStream(carrier *protocol.MuxSession, host string, port int) (socks5.Stream, bool, error) {
-	// broken 为 true 表示载体已失效，调用方应摘除该载体换路重试
+	// broken 表示载体已失效，调用方应摘除后换路重试
 	streamID := c.server.nextStreamID()
+	// 先登记流与回告等待通道再写建流指令，回告与目标数据都可能先到达
+	stream, err := carrier.OpenAwait(streamID)
+	if err != nil {
+		return nil, true, nil
+	}
 	payload, err := protocol.EncodeJSON(protocol.NewStreamRequest{StreamID: streamID, Host: host, Port: port, Compress: true, Mux: true})
 	if err != nil {
+		carrier.Discard(streamID)
 		return nil, false, &socks5.ReplyError{Reply: socks5.ReplyGeneralFailure, Err: err}
 	}
 	if err := carrier.WriteFrame(protocol.Frame{Type: protocol.FrameNewStream, Payload: payload}); err != nil {
-		return nil, true, nil
-	}
-	// 先登记流再等待回告，客户端先于回告送达的数据帧不会因为查无此流而被丢弃
-	stream := carrier.Open(streamID)
-	if stream == nil {
+		carrier.Discard(streamID)
 		return nil, true, nil
 	}
 	message, err := carrier.WaitReply(streamID, streamHandshakeTimeout)

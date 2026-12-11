@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -32,26 +33,29 @@ type session struct {
 	conn         net.Conn       // 登录连接
 	clientID     string         // 客户端唯一标识，登录时上报，服务端据此分配端口并识别空闲连接
 	socksPort    int            // 服务端分配的 SOCKS5 端口
+	sharedPort   int            // 服务端共享入口端口，零表示服务端未开启该入口
 	poolSize     int            // 与服务端约定的空闲连接数
 	writeMu      sync.Mutex     // 串行化控制连接上的帧写入
 	mu           sync.Mutex     // 保护 idleConns 与 busyConns
 	idleConns    []net.Conn     // 已建立、等待服务端下发建流指令的数据连接
 	busyConns    []net.Conn     // 已取出、正在转发的隧道连接，会话结束时必须与空闲连接一起关闭
-	fillReqs     chan int       // 承载服务端下发的补池请求数量
+	fillMu       sync.Mutex     // 保护 fillPending
+	fillPending  int            // 服务端尚未补足的空闲连接数
+	fillSignal   chan struct{}  // 补池协程的唤醒信号
 	lastPongNano atomic.Int64   // 最近一次服务端心跳时间
 	closeOnce    sync.Once      // 保证会话只关闭一次
-	closed       chan struct{}  // 在会话结束时关闭
+	closed       chan struct{}  // 会话结束时关闭
 	wg           sync.WaitGroup // 等待所有后台协程退出
 }
 
 // newSession 创建客户端会话
 func newSession(client *Client, conn net.Conn) *session {
 	s := &session{
-		client:   client,
-		conn:     conn,
-		clientID: client.config().ID,
-		fillReqs: make(chan int, 64),
-		closed:   make(chan struct{}),
+		client:     client,
+		conn:       conn,
+		clientID:   client.config().ID,
+		fillSignal: make(chan struct{}, 1),
+		closed:     make(chan struct{}),
 	}
 	s.lastPongNano.Store(time.Now().UnixNano())
 	return s
@@ -65,6 +69,12 @@ func (s *session) run() error {
 	}
 	app.Logf("client", "已连接服务端 %s，SOCKS5 端口 %d，空闲连接数 %d",
 		s.client.serverAddress(), s.socksPort, s.poolSize)
+	// 共享入口由服务端给出，供别处的外部程序借用本客户端的网络，客户端自己不连它
+	if s.sharedPort > 0 {
+		address := net.JoinHostPort(s.client.config().ServerHost, strconv.Itoa(s.sharedPort))
+		app.Logf("client", "别处的外部程序可经服务端共享入口 %s 借用本客户端的网络：SOCKS5 账号填服务端分配的端口 %d，密码填客户端 ID %s",
+			address, s.socksPort, s.clientID)
+	}
 	s.wg.Add(1)
 	go s.fillLoop()
 	s.wg.Add(1)
@@ -116,6 +126,7 @@ func (s *session) login() error {
 		s.clientID = result.ClientID
 	}
 	s.socksPort = result.SocksPort
+	s.sharedPort = result.SharedPort
 	s.poolSize = result.PoolSize
 	if s.poolSize <= 0 {
 		s.poolSize = s.client.config().PoolSize
@@ -156,7 +167,7 @@ func (s *session) readLoop() {
 	}
 }
 
-// enqueueFill 把服务端请求的补池数量交给补池协程
+// enqueueFill 把服务端请求的补池数量累加到待补额度并唤醒补池协程
 func (s *session) enqueueFill(count int) {
 	if count <= 0 {
 		return
@@ -164,12 +175,24 @@ func (s *session) enqueueFill(count int) {
 	if s.poolSize > 0 && count > s.poolSize {
 		count = s.poolSize
 	}
+	// 待补额度只累加，丢掉的数量不会再补回来
+	s.fillMu.Lock()
+	s.fillPending += count
+	s.fillMu.Unlock()
 	select {
-	case s.fillReqs <- count:
-	case <-s.closed:
+	case s.fillSignal <- struct{}{}:
 	default:
-		// 队列已满说明补池协程正忙，本次请求丢弃后由服务端重新下发
+		// 已有未处理的唤醒信号
 	}
+}
+
+// takeFill 取走全部待补数量并清零
+func (s *session) takeFill() int {
+	s.fillMu.Lock()
+	defer s.fillMu.Unlock()
+	count := s.fillPending
+	s.fillPending = 0
+	return count
 }
 
 // send 在控制连接上串行写出一帧
@@ -215,45 +238,48 @@ func (s *session) fillLoop() {
 		select {
 		case <-s.closed:
 			return
-		case count := <-s.fillReqs:
-			if err := s.addIdleConn(count); err != nil {
-				if !s.isClosed() {
-					app.Logf("client", "建立空闲连接失败: %v", err)
-				}
-				select {
-				case <-s.closed:
-					return
-				case <-time.After(fillRetryInterval):
-				}
-				s.enqueueFill(count - 1)
+		case <-s.fillSignal:
+		}
+		for {
+			count := s.takeFill()
+			if count <= 0 {
+				break
+			}
+			remaining, err := s.addIdleConn(count)
+			if err != nil && !s.isClosed() {
+				app.Logf("client", "建立空闲连接失败: %v", err)
+			}
+			if remaining <= 0 {
+				continue
+			}
+			// 没补足的数量放回待补额度，服务端不会周期性补池
+			s.enqueueFill(remaining)
+			select {
+			case <-s.closed:
+				return
+			case <-time.After(fillRetryInterval):
 			}
 		}
 	}
 }
 
-// addIdleConn 建立指定数量的空闲数据连接并加入空闲池
-func (s *session) addIdleConn(count int) error {
+// addIdleConn 建立指定数量的空闲数据连接并加入空闲池，返回没能补足的数量
+func (s *session) addIdleConn(count int) (int, error) {
 	added := 0
 	for i := 0; i < count; i++ {
 		conn, err := s.client.dialServer()
 		if err != nil {
-			if added == 0 {
-				return err
-			}
-			break
+			return count - added, err
 		}
 		if err := s.announceIdle(conn); err != nil {
 			_ = conn.Close()
-			if added == 0 {
-				return err
-			}
-			break
+			return count - added, err
 		}
 		s.mu.Lock()
 		if s.isClosedLocked() {
 			s.mu.Unlock()
 			_ = conn.Close()
-			break
+			return count - added, nil
 		}
 		s.idleConns = append(s.idleConns, conn)
 		s.mu.Unlock()
@@ -261,7 +287,7 @@ func (s *session) addIdleConn(count int) error {
 		s.wg.Add(1)
 		go s.serveIdle(conn)
 	}
-	return nil
+	return 0, nil
 }
 
 // announceIdle 在新建的空闲连接上首帧上报归属
@@ -337,7 +363,7 @@ func (s *session) promoteMux(conn net.Conn, request protocol.NewStreamRequest) {
 	target, reason, err := dialTarget(request.Host, request.Port, dialTimeout)
 	if err != nil {
 		// 首条流拨号失败就按普通建流失败回告，连接随之关闭，服务端会换一条空闲连接重试
-		s.reportFailure(conn, request.StreamID, reason, err)
+		s.failIdle(conn, request.StreamID, reason, err)
 		return
 	}
 	raw := conn
@@ -348,8 +374,9 @@ func (s *session) promoteMux(conn net.Conn, request protocol.NewStreamRequest) {
 	// 先登记流再回告，服务端回告后立即写出的数据帧不会因为查无此流被丢弃
 	stream := carrier.Open(request.StreamID)
 	if stream == nil {
-		_ = raw.Close()
+		// 载体已被会话收尾关闭，回告失败让服务端立刻换连接
 		_ = target.Close()
+		s.failIdle(raw, request.StreamID, protocol.ReasonOther, errors.New("复用载体已关闭"))
 		return
 	}
 	payload, err := protocol.EncodeJSON(protocol.NewWorkConn{
@@ -360,14 +387,15 @@ func (s *session) promoteMux(conn net.Conn, request protocol.NewStreamRequest) {
 		Mux:      true,
 	})
 	if err != nil {
-		_ = raw.Close()
 		_ = target.Close()
+		s.failIdle(raw, request.StreamID, protocol.ReasonOther, err)
 		return
 	}
 	_ = raw.SetWriteDeadline(time.Now().Add(handshakeTimeout))
 	if err := protocol.WriteFrame(raw, protocol.Frame{Type: protocol.FrameNewWorkConn, Payload: payload}); err != nil {
-		_ = raw.Close()
+		// 回告写不出去说明连接已失效
 		_ = target.Close()
+		s.dropIdle(raw)
 		return
 	}
 	_ = raw.SetWriteDeadline(time.Time{})
@@ -375,9 +403,15 @@ func (s *session) promoteMux(conn net.Conn, request protocol.NewStreamRequest) {
 	s.addBusy(raw)
 	// 转发协程独立运行，载体读取协程退出时流被关闭，转发随之结束
 	go relay(stream, target)
-	// Serve 返回即载体结束，会话收尾关闭连接后从这里退出
+	// Serve 返回即载体结束，连接由 Serve 自己关闭
 	carrier.Serve()
 	s.dropBusy(raw)
+}
+
+// failIdle 把空闲连接移出空闲池并回告建流失败
+func (s *session) failIdle(conn net.Conn, streamID uint64, reason string, cause error) {
+	s.removeIdle(conn)
+	s.reportFailure(conn, streamID, reason, cause)
 }
 
 // handleMuxNewStream 处理复用载体上的建流指令

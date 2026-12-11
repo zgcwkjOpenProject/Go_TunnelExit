@@ -270,13 +270,13 @@ func TestMuxSessionStreams(t *testing.T) {
 	if err != nil {
 		t.Fatalf("编码建流指令失败: %v", err)
 	}
+	// 先登记流与回告等待通道再发建流指令，与服务端真实开流顺序一致
+	stream, err := serverSession.OpenAwait(7)
+	if err != nil {
+		t.Fatalf("登记流失败: %v", err)
+	}
 	if err := serverSession.WriteFrame(protocol.Frame{Type: protocol.FrameNewStream, Payload: payload}); err != nil {
 		t.Fatalf("发送建流指令失败: %v", err)
-	}
-	// 先登记流再等待回告，与服务端真实开流顺序一致
-	stream := serverSession.Open(7)
-	if stream == nil {
-		t.Fatal("登记流失败")
 	}
 	message, err := serverSession.WaitReply(7, 5*time.Second)
 	if err != nil {

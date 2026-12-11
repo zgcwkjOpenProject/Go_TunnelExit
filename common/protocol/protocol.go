@@ -102,8 +102,9 @@ func ReadFrame(reader io.Reader) (Frame, error) {
 	default:
 		return Frame{}, fmt.Errorf("%w: %d", ErrUnknownFrame, header[0])
 	}
-	length := int(binary.BigEndian.Uint32(header[9:13]))
-	if length > limit {
+	length := binary.BigEndian.Uint32(header[9:13])
+	// 先按无符号比较上限，避免长度溢出后跳过校验
+	if length > uint32(limit) {
 		return Frame{}, ErrPayloadTooLarge
 	}
 	frame := Frame{
@@ -131,11 +132,12 @@ type LoginRequest struct {
 
 // LoginResult 是服务端返回的登录结果
 type LoginResult struct {
-	OK        bool   `json:"ok"`                  // 登录是否成功
-	Error     string `json:"error,omitempty"`     // 失败原因
-	ClientID  string `json:"clientId,omitempty"`  // 登录时确认的客户端标识
-	SocksPort int    `json:"socksPort,omitempty"` // 分配给该客户端的 SOCKS5 端口
-	PoolSize  int    `json:"poolSize,omitempty"`  // 服务端最终确定的连接池大小
+	OK         bool   `json:"ok"`                   // 登录是否成功
+	Error      string `json:"error,omitempty"`      // 失败原因
+	ClientID   string `json:"clientId,omitempty"`   // 登录时确认的客户端标识
+	SocksPort  int    `json:"socksPort,omitempty"`  // 分配给该客户端的 SOCKS5 端口
+	SharedPort int    `json:"sharedPort,omitempty"` // 服务端共享入口端口，零表示服务端未开启该入口
+	PoolSize   int    `json:"poolSize,omitempty"`   // 服务端最终确定的连接池大小
 }
 
 // NewStreamRequest 是服务端要求客户端建立一条出网连接的指令
