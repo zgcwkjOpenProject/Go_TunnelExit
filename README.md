@@ -110,7 +110,7 @@ sequenceDiagram
 ./build.ps1 -Only zip,fnos,synology,openwrt  # 指定平台
 ```
 
-产物在 `dist/`，版本号取自 `common/version`。只编译本机程序并跑测试：
+产物在 `dist/`，版本号取自 `common/version`。飞牛套件用本机 `platforms/fnos` 下的 `developer.crt` 与 `developer.key` 签名，凭据不进版本库，缺失时打未签名包，仅本地测试可用。只编译本机程序并跑测试：
 
 ```bash
 cd common

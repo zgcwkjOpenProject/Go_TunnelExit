@@ -18,6 +18,12 @@
 .PARAMETER Role
     套件角色，默认生成服务端与客户端两个套件
 
+.PARAMETER Key
+    套件签名私钥，缺省时探测 fnos 目录下的 developer.key
+
+.PARAMETER Cert
+    套件签名证书，缺省时探测 fnos 目录下的 developer.crt
+
 .EXAMPLE
     .\platforms\build-fnos.ps1
     .\platforms\build-fnos.ps1 -Arch arm64
@@ -28,7 +34,9 @@ param(
     [ValidateSet('all', 'x86', 'arm64')]
     [string]$Arch = 'all',
     [ValidateSet('all', 'server', 'client')]
-    [string]$Role = 'all'
+    [string]$Role = 'all',
+    [string]$Key,
+    [string]$Cert
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,13 +67,31 @@ if (-not (Test-Path -LiteralPath $VersionFile -PathType Leaf)) { throw '无法�
 $PackageVersion = (Get-Content -LiteralPath $VersionFile -Raw).Trim()
 if ([string]::IsNullOrWhiteSpace($PackageVersion)) { throw '无法确定版本号：common/version 为空' }
 
+# 签名凭据：优先取参数，其次取仓库内随包附带的签发证书与本地私钥
+if (-not $Key -and -not $Cert) {
+    $defaultKey = Join-Path $FnosDir 'developer.key'
+    $defaultCert = Join-Path $FnosDir 'developer.crt'
+    if ((Test-Path -LiteralPath $defaultKey -PathType Leaf) -and (Test-Path -LiteralPath $defaultCert -PathType Leaf)) {
+        $Key = $defaultKey
+        $Cert = $defaultCert
+    }
+}
+if ($Key -or $Cert) {
+    if (-not $Key -or -not $Cert) { throw '签名需要同时提供 -Key 与 -Cert' }
+    $Key = (Resolve-Path -LiteralPath $Key).Path
+    $Cert = (Resolve-Path -LiteralPath $Cert).Path
+}
+
 # 架构与角色都取默认值时逐个组合，其余调用复用同一套打包流程
 if ($Arch -eq 'all' -or $Role -eq 'all') {
     $archTargets = if ($Arch -eq 'all') { @('x86', 'arm64') } else { @($Arch) }
     $roleTargets = if ($Role -eq 'all') { @('server', 'client') } else { @($Role) }
     foreach ($targetArch in $archTargets) {
         foreach ($targetRole in $roleTargets) {
-            & $PSCommandPath -Arch $targetArch -Role $targetRole
+            $forward = @{ Arch = $targetArch; Role = $targetRole }
+            if ($Key) { $forward.Key = $Key }
+            if ($Cert) { $forward.Cert = $Cert }
+            & $PSCommandPath @forward
             if ($LASTEXITCODE -ne 0) { throw "$targetArch $targetRole 打包失败，退出码 $LASTEXITCODE" }
         }
     }
@@ -226,7 +252,16 @@ foreach ($f in $textFiles) {
 Write-Host '[3/4] 调用 fnpack 打包 ...' -ForegroundColor Cyan
 Push-Location $Stage
 try {
-    & $Fnpack build -d .
+    $fnpackArgs = @('build', '-d', '.')
+    if ($Key -and $Cert) {
+        $fnpackArgs += @('--key', $Key, '--cert', $Cert)
+    }
+    else {
+        # 缺签名凭据时跳过签名，仅用于本地测试，产物不能上架
+        Write-Warning '未提供 -Key/-Cert，改用 --nosign 打包（未签名，仅本地测试用）'
+        $fnpackArgs += '--nosign'
+    }
+    & $Fnpack @fnpackArgs
     if ($LASTEXITCODE -ne 0) {
         throw "fnpack 构建失败，退出码 $LASTEXITCODE"
     }

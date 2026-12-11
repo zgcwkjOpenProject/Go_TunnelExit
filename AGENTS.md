@@ -149,6 +149,7 @@ TunnelExit 是一套反向 SOCKS5 隧道，把服务器上的 SOCKS5 出网流�
 - 区分角色的平台外壳按 `server/` 与 `client/` 分目录存放，两套外壳共用平台根目录下的图标等共享资源；构建脚本按 `-Role` 选择源码目录、二进制、套件内配置文件与产物名
 - Android 外壳只有客户端，不分角色目录，`build-android.ps1` 也不提供 `-Role` 与 `-Arch` 参数，产物名直接按客户端前缀拼出
 - Android 发布签名凭据只放 `platforms/android/signing.local.ps1`，该文件不进版本库，模板是 `signing.local.example.ps1`；凭据缺失或证书不存在时构建脚本退回输出未签名 APK，不报错也不使用任何内置口令
+- 飞牛套件签名用 `platforms/fnos` 下的 `developer.crt` 与 `developer.key`，也可用 `-Key`、`-Cert` 指定；签名凭据都不进版本库，凭据缺失时退回 `--nosign` 打未签名包，仅用于本地测试
 - 构建脚本直接调用 `Invoke-TunnelExitBuild` 并写明 `./cmd/server` 或 `./cmd/client`，新增平台包时不要塞进用不到的角色
 - 套件外壳只拉起本角色对应的二进制，不提供切换角色的入口；服务端外壳也只搬运服务端的配置与记录文件
 - 套件在应用中心与桌面上的显示名统一用产品名 `TunnelExit`，角色靠套件描述与包名前缀区分；OpenWrt 服务端与客户端同处 LuCI「服务」菜单且菜单项没有说明文字，客户端入口保留「TunnelExit 客户端」以便区分
